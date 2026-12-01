@@ -338,17 +338,24 @@ func (c *Client) LookupCache(domain string, strategy C.DomainStrategy) ([]netip.
 			return response, true
 		}
 	} else {
-		response4, _ := c.questionCache(dns.Question{
+		response4, err4 := c.questionCache(dns.Question{
 			Name:   dnsName,
 			Qtype:  dns.TypeA,
 			Qclass: dns.ClassINET,
 		}, nil)
-		response6, _ := c.questionCache(dns.Question{
+		response6, err6 := c.questionCache(dns.Question{
 			Name:   dnsName,
 			Qtype:  dns.TypeAAAA,
 			Qclass: dns.ClassINET,
 		}, nil)
-		if len(response4) > 0 || len(response6) > 0 {
+		// A and AAAA responses are cached independently, so the cache is only a
+		// complete answer when both queries are present. Returning a partial result
+		// here makes lookups racing with the first resolution see one address family
+		// only, which breaks prefer_ipv4 dialing on hosts without IPv6 connectivity.
+		if err4 != ErrNotCached && err6 != ErrNotCached {
+			if len(response4) == 0 && len(response6) == 0 {
+				return nil, true
+			}
 			return sortAddresses(response4, response6, strategy), true
 		}
 	}
