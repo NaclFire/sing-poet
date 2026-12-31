@@ -39,6 +39,9 @@ type Controller struct {
 	author *Authenticator
 	ctx    context.Context
 
+	// 面板连续返回空用户列表的次数, 用于识别面板抖动
+	emptyUserListCount int
+
 	// environment = development testing staging production
 	env string
 }
@@ -251,12 +254,23 @@ func (c *Controller) userInfoMonitor() (err error) {
 	var onlineUsers []api.OnlineUser
 	userArr := c.author.ListUsers()
 	if len(userArr) == 0 {
-		c.log("traffic zero online user", "info")
-		return nil
+		c.log("traffic zero online user, report empty traffic/online list to panel", "warn")
 	}
 	for _, user := range userArr {
 		// 获取用户流量
 		sent, recv := user.ResetTraffic()
+
+		// 在线 IP 必须对所有用户都取一次, 不能因为本期没有流量就跳过,
+		// 否则 IP 会一直留在表里, 后续上报的在线数和设备数会越来越失真
+		iplist := user.ResetIPTable()
+		for _, ip := range iplist {
+			onlineUsers = append(onlineUsers, api.OnlineUser{
+				UID: user.UID,
+				IP:  ip,
+			})
+
+		} //END online user
+
 		if sent == 0 && recv == 0 {
 			continue
 		}
@@ -276,31 +290,18 @@ func (c *Controller) userInfoMonitor() (err error) {
 			Email:    user.hash,
 			Upload:   up,
 			Download: down})
-
-		// 在线用户
-		iplist := user.ResetIPTable()
-		for _, ip := range iplist {
-			onlineUsers = append(onlineUsers, api.OnlineUser{
-				UID: user.UID,
-				IP:  ip,
-			})
-
-		} //END online user
 	}
 
 	userCounter := len(userTraffic)
 	ipCounter := len(onlineUsers)
-	//report traffic
-	if userCounter > 0 {
-		if err = c.apiClient.ReportUserTraffic(&userTraffic); err != nil {
-			c.log(fmt.Sprintf("report traffic err:%v", err.Error()), "error")
-		}
+
+	// 即使没有流量/在线用户也要上报. SSPanel 的 /mod_mu/users/traffic 会用本次上报的
+	// 条目数更新节点在线数(node.online_user), 不上报的话面板会一直停留在旧的错误值上.
+	if err = c.apiClient.ReportUserTraffic(&userTraffic); err != nil {
+		c.log(fmt.Sprintf("report traffic err:%v", err.Error()), "error")
 	}
-	//report online users
-	if ipCounter > 0 {
-		if err = c.apiClient.ReportNodeOnlineUsers(&onlineUsers); err != nil {
-			c.log(fmt.Sprintf("report online users err:%v", err.Error()), "error")
-		}
+	if err = c.apiClient.ReportNodeOnlineUsers(&onlineUsers); err != nil {
+		c.log(fmt.Sprintf("report online users err:%v", err.Error()), "error")
 	}
 	c.log(fmt.Sprintf("userInfoMonitor>>ReportUserOnline userCounter:%d ipCounter:%d", userCounter, ipCounter), "info")
 

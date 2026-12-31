@@ -51,8 +51,7 @@ func (u *User) Close() error {
 
 func (u *User) AddIP(ip string) bool {
 	//先加入ip
-	_, found := u.ipTable.Load(ip)
-	if found {
+	if _, found := u.ipTable.Load(ip); found {
 		return true //无需限制, 再table中
 	}
 
@@ -64,7 +63,10 @@ func (u *User) AddIP(ip string) bool {
 		}
 	}
 
-	u.ipTable.Store(ip, true)
+	// 并发下同一个 IP 只能计数一次
+	if _, loaded := u.ipTable.LoadOrStore(ip, true); loaded {
+		return true
+	}
 	u.ipNum.Add(1)
 
 	return true
@@ -179,10 +181,13 @@ func (u *User) ResetIPTable() []string {
 
 			//reset
 			u.ipTable.Delete(ip)
-			u.ipNum.Add(-1)
 		}
 		return true
 	})
+
+	if len(iplist) > 0 {
+		u.ipNum.Add(-int32(len(iplist)))
+	}
 
 	return iplist
 }

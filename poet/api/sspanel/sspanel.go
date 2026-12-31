@@ -22,6 +22,10 @@ var (
 	hostRe       = regexp.MustCompile(`(?m)host=([\w.]+)\|?`)        // Host
 )
 
+// onlineReportValidDuration 上一次在线 IP 上报名单的有效期.
+// 超过这个时间没有成功上报, 就不再参与设备数核算, 避免使用过期数据.
+const onlineReportValidDuration = 3 * time.Minute
+
 // APIClient create a api client to the panel.
 type APIClient struct {
 	client              *resty.Client
@@ -36,6 +40,7 @@ type APIClient struct {
 	DisableCustomConfig bool
 	LocalRuleList       []api.DetectRule
 	LastReportOnline    map[int]int
+	LastReportOnlineAt  time.Time
 	access              sync.Mutex
 	version             string
 	eTags               map[string]string
@@ -210,10 +215,6 @@ func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
 		return nil, errors.New(api.UserNotModified)
 	}
 
-	if res.Header().Get("ETag") != "" && res.Header().Get("ETag") != c.eTags["users"] {
-		c.eTags["users"] = res.Header().Get("ETag")
-	}
-
 	response, err := c.parseResponse(res, path, err)
 	if err != nil {
 		return nil, err
@@ -229,6 +230,16 @@ func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
 		res, _ := json.Marshal(userListResponse)
 		return nil, fmt.Errorf("parse user list failed: %s", string(res))
 	}
+
+	// 只有非空列表才缓存 ETag:
+	// 面板抖动返回空列表时如果缓存了空列表的 ETag, 面板恢复后相同的用户列表会命中 304,
+	// 本地就会一直停留在空列表状态. 保留旧 ETag 则可以在列表恢复时直接拿到 304 并保持原有用户.
+	if len(*userList) > 0 {
+		if eTag := res.Header().Get("ETag"); eTag != "" && eTag != c.eTags["users"] {
+			c.eTags["users"] = eTag
+		}
+	}
+
 	return userList, nil
 }
 
@@ -271,7 +282,6 @@ func (c *APIClient) ReportNodeOnlineUsers(onlineUserList *[]api.OnlineUser) erro
 			reportOnline[user.UID] = 1
 		}
 	}
-	c.LastReportOnline = reportOnline // Update LastReportOnline
 
 	postData := &PostData{Data: data}
 	path := "/mod_mu/users/aliveip"
@@ -286,6 +296,11 @@ func (c *APIClient) ReportNodeOnlineUsers(onlineUserList *[]api.OnlineUser) erro
 	if err != nil {
 		return err
 	}
+
+	// 只有上报成功后才更新本地的在线记录, 失败时保留上一次的有效数据,
+	// 避免因为面板短时间不可用导致设备数核算全部按 0 计算
+	c.LastReportOnline = reportOnline
+	c.LastReportOnlineAt = time.Now()
 
 	return nil
 }
@@ -814,14 +829,20 @@ func (c *APIClient) ParseTUICNodeResponse(nodeInfoResponse *NodeInfoResponse) (*
 // ParseUserListResponse parse the response for the given node info format
 func (c *APIClient) ParseUserListResponse(userInfoResponse *[]UserResponse) (*[]api.UserInfo, error) {
 	c.access.Lock()
-	// Clear Last report log
-	defer func() {
-		c.LastReportOnline = make(map[int]int)
-		c.access.Unlock()
-	}()
+	defer c.access.Unlock()
+
+	// LastReportOnline 由 ReportNodeOnlineUsers 上报成功后更新, 这里不再清空.
+	// 之前每次解析用户列表都清空, 会造成同一周期内"先解析后上报"时设备数核算全部按 0 计算,
+	// 用户被误判为额度已满而从本地列表剔除(甚至整个列表变空).
+	// 这里只使用有效期内的上报名单, 过期数据不参与核算.
+	var lastReport map[int]int
+	if !c.LastReportOnlineAt.IsZero() && time.Since(c.LastReportOnlineAt) <= onlineReportValidDuration {
+		lastReport = c.LastReportOnline
+	}
 
 	var deviceLimit, localDeviceLimit int = 0, 0
 	var speedLimit uint64 = 0
+	var limitExceeded int
 	var userList []api.UserInfo
 	for _, user := range *userInfoResponse {
 		if c.DeviceLimit > 0 {
@@ -833,18 +854,26 @@ func (c *APIClient) ParseUserListResponse(userInfoResponse *[]UserResponse) (*[]
 		// If there is still device available, add the user
 		if deviceLimit > 0 && user.AliveIP > 0 {
 			lastOnline := 0
-			if v, ok := c.LastReportOnline[user.ID]; ok {
-				lastOnline = v
+			if lastReport != nil {
+				lastOnline = lastReport[user.ID]
+			}
+			// 本节点上报过的 IP 不应算作"被其它节点占用"
+			occupiedByOthers := user.AliveIP - lastOnline
+			if occupiedByOthers < 0 {
+				occupiedByOthers = 0
 			}
 			// If there are any available device.
-			if localDeviceLimit = deviceLimit - user.AliveIP + lastOnline; localDeviceLimit > 0 {
+			if localDeviceLimit = deviceLimit - occupiedByOthers; localDeviceLimit > 0 {
 				deviceLimit = localDeviceLimit
 				// If this backend server has reported any user in the last reporting period.
 			} else if lastOnline > 0 {
 				deviceLimit = lastOnline
-				// Remove this user.
+				// 额度已被其它节点占满且本节点没有在线记录.
+				// 这里以前会 continue 把用户从本地列表中剔除, 面板 alive_ip 延迟过期或上报抖动时
+				// 会把用户大面积踢下线且无法重连, 现在改为保留用户并只给最小设备额度.
 			} else {
-				continue
+				deviceLimit = 1
+				limitExceeded++
 			}
 		}
 
@@ -862,6 +891,10 @@ func (c *APIClient) ParseUserListResponse(userInfoResponse *[]UserResponse) (*[]
 			Port:        user.Port,
 			Method:      user.Method,
 		})
+	}
+
+	if limitExceeded > 0 {
+		log.Printf("device limit exceeded for %d users, keep them with device limit 1", limitExceeded)
 	}
 
 	return &userList, nil
