@@ -2,7 +2,9 @@ package panel
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"dario.cat/mergo"
@@ -31,6 +33,35 @@ func NewPanel(panelConfig *Config) *Panel {
 	return p
 }
 
+// resolveInboundTag 在已注册的 inbound tag 中定位节点配置的 InTag.
+// 优先精确匹配; 大小写不一致时容忍并提示; InTag 为空且只有一个 inbound 时直接使用它.
+// 返回实际使用的 tag、需要提示用户的说明、是否匹配成功.
+func resolveInboundTag(inTag string, tags []string) (tag string, note string, ok bool) {
+	if inTag != "" {
+		for _, t := range tags {
+			if t == inTag {
+				return t, "", true
+			}
+		}
+		var folded []string
+		for _, t := range tags {
+			if strings.EqualFold(t, inTag) {
+				folded = append(folded, t)
+			}
+		}
+		if len(folded) == 1 {
+			return folded[0], fmt.Sprintf("配置的 InTag %q 与实际 inbound tag %q 大小写不一致", inTag, folded[0]), true
+		}
+		return "", "", false
+	}
+
+	// 只配置了一个 inbound 且没有指定 InTag 时, 直接使用它
+	if len(tags) == 1 {
+		return tags[0], fmt.Sprintf("未配置 InTag, 自动使用唯一的 inbound %q", tags[0]), true
+	}
+	return "", "", false
+}
+
 // Start the panel
 func (p *Panel) Start() {
 
@@ -48,21 +79,45 @@ func (p *Panel) Start() {
 	//node counter
 	nodeCounter := 0
 
+	// 启动时输出一次已注册的 inbound, 方便排查 InTag 写错/漏写
+	inboundTags := ss.InboundTags()
+	log.Info(fmt.Sprintf("registered inbounds: %v", inboundTags))
+
 	// Load Nodes config
 	for _, nodeConfig := range p.panelConfig.NodesConfig {
+		if nodeConfig.ApiConfig == nil {
+			log.Warn("node config missing ApiConfig, skip")
+			continue
+		}
 		log.Info("processing NodeId: ", nodeConfig.ApiConfig.NodeID)
 
 		//inbound
 		var inbound *adapter.Inbound
 
+		// 兼容两种写法: 节点级 InTag, 以及旧版写在 ApiConfig.InTag 里
 		inTag := nodeConfig.InTag
+		if inTag == "" {
+			inTag = nodeConfig.ApiConfig.InTag
+		}
 		outTag := nodeConfig.OutTag
-		if in, ok := ss.Inbounds[inTag]; ok {
-			inbound = in
-		} else {
-			log.Warn("unkown inbound with Tag:", nodeConfig.ApiConfig.InTag)
+
+		tag, note, ok := resolveInboundTag(inTag, inboundTags)
+		if !ok {
+			log.Warn(fmt.Sprintf("node %d: unknown inbound with Tag: %q, available inbounds: %v",
+				nodeConfig.ApiConfig.NodeID, inTag, inboundTags))
 			continue
 		}
+		if note != "" {
+			log.Warn(fmt.Sprintf("node %d: %s, use inbound tag %q", nodeConfig.ApiConfig.NodeID, note, tag))
+		}
+		inbound = ss.GetInoud(tag)
+		if inbound == nil {
+			log.Warn(fmt.Sprintf("node %d: unknown inbound with Tag: %q, available inbounds: %v",
+				nodeConfig.ApiConfig.NodeID, tag, inboundTags))
+			continue
+		}
+		// controller 按实际 inbound tag 注册, 否则路由时取不到用户计数器
+		inTag = tag
 
 		//panel webapi
 		var apiClient api.API
@@ -96,7 +151,8 @@ func (p *Panel) Start() {
 
 	//empty node
 	if nodeCounter == 0 {
-		log.Panic("no Node with InTag found!")
+		log.Panic(fmt.Sprintf("no Node with InTag found! available inbounds: %v, "+
+			"please make sure \"InTag\" in panel config matches the inbound tag in sing-box config", inboundTags))
 		os.Exit(1)
 	}
 
