@@ -1,8 +1,6 @@
 package shortcuts
 
 import (
-	"sort"
-
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/poet/controller"
 )
@@ -18,16 +16,6 @@ func (ss *singleton) GetInoud(tag string) *adapter.Inbound {
 		return in
 	}
 	return nil
-}
-
-// InboundTags 返回已注册的所有 inbound tag, 用于启动失败时提示可用配置
-func (ss *singleton) InboundTags() []string {
-	tags := make([]string, 0, len(ss.Inbounds))
-	for tag := range ss.Inbounds {
-		tags = append(tags, tag)
-	}
-	sort.Strings(tags)
-	return tags
 }
 
 func (ss *singleton) SetContrl(ct *controller.Controller, inTag string, outTag string) {
